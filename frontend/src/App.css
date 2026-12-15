@@ -1,0 +1,21 @@
+body { margin: 0; font-family: "Segoe UI", Arial, sans-serif; background: #f4f1ff; }
+.app { max-width: 760px; margin: 0 auto; padding: 24px; height: 100vh;
+  box-sizing: border-box; display: flex; flex-direction: column; }
+h1 { color: #2d1f66; text-align: center; }
+.chat { flex: 1; overflow-y: auto; display: flex; flex-direction: column;
+  gap: 12px; padding: 12px; }
+.hint { text-align: center; color: #8a84a3; }
+.msg { max-width: 80%; padding: 12px 16px; border-radius: 16px;
+  line-height: 1.5; white-space: pre-wrap; }
+.msg p { margin: 0; }
+.msg.user { align-self: flex-end; background: #5b3cc4; color: white; }
+.msg.bot { align-self: flex-start; background: white; border: 1px solid #ddd6f5; }
+.msg small { display: block; margin-top: 8px; color: #6e6888; }
+.ask-box { display: flex; gap: 8px; }
+.ask-box input { flex: 1; padding: 14px; font-size: 16px;
+  border: 1px solid #cfc4f4; border-radius: 12px; }
+.ask-box button { padding: 14px 24px; border: none; border-radius: 12px;
+  background: #ffc94d; font-weight: bold; cursor: pointer; }
+
+  .upload { padding: 14px; border-radius: 12px; background: white;
+  border: 1px solid #cfc4f4; cursor: pointer; }
