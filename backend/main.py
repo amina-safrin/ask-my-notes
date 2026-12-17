@@ -1,11 +1,11 @@
 # main.py - our backend: the "waiter" between the screen and the AI
 import os
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from groq import Groq
-from ingest import collection
+from ingest import add_pdf, clear_notes, collection, get_active_file
 
 load_dotenv()                                  # read the .env file
 ai = Groq(api_key=os.getenv("GROQ_API_KEY"))   # the AI brain
@@ -25,12 +25,23 @@ class Question(BaseModel):
 
 @app.get("/")
 def home():
-    return {"status": "running", "pieces": collection.count()}
+    return {
+        "status": "running",
+        "pieces": collection.count(),
+        "active_file": get_active_file(),
+    }
 
 @app.post("/ask")
 def ask(q: Question):
-    # 1. FIND the 4 pieces of your notes that match best
-    results = collection.query(query_texts=[q.question], n_results=4)
+    count = collection.count()
+    if count == 0:
+        return {
+            "answer": "No PDF is loaded yet. Please upload a PDF first!",
+            "sources": [],
+        }
+
+    # 1. FIND up to 4 pieces of your notes that match best
+    results = collection.query(query_texts=[q.question], n_results=min(4, count))
     pieces = results["documents"][0]
     sources = results["metadatas"][0]
 
@@ -57,14 +68,25 @@ Question: {q.question}"""
     return {"answer": answer, "sources": sources}
 
 # ---------- BONUS: upload a PDF from the web page ----------
-from fastapi import UploadFile
-from ingest import add_pdf
-
 @app.post("/upload")
 def upload(file: UploadFile):
+    os.makedirs("docs", exist_ok=True)
     name = os.path.basename(file.filename)
     path = os.path.join("docs", name)
     with open(path, "wb") as f:
         f.write(file.file.read())
+
+    # Replace previous PDF data so answers come only from this uploaded PDF
+    clear_notes()
     count = add_pdf(path)
-    return {"message": f"Added {name} ({count} pieces). Ask me!"}
+    if count == 0:
+        return {
+            "message": f"Cleared previous notes, but no readable text was found in {name}.",
+            "filename": name,
+            "pieces": 0,
+        }
+    return {
+        "message": f"Loaded {name} ({count} pieces). Ask me anything about {name}!",
+        "filename": name,
+        "pieces": count,
+    }

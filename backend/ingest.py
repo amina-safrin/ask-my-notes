@@ -8,6 +8,22 @@ from pypdf import PdfReader
 client = chromadb.PersistentClient(path="notes_db")
 collection = client.get_or_create_collection("my_notes")
 
+def clear_notes():
+    """Remove all stored chunks from the ChromaDB collection."""
+    ids = collection.get()["ids"]
+    if ids:
+        collection.delete(ids=ids)
+
+
+def get_active_file():
+    """Return the source filename currently stored in ChromaDB, if any."""
+    if collection.count() == 0:
+        return None
+    result = collection.get(limit=1, include=["metadatas"])
+    metadatas = result.get("metadatas") or []
+    return metadatas[0].get("source") if metadatas else None
+
+
 def cut_into_pieces(text, size=800, overlap=100):
     pieces = []
     start = 0
