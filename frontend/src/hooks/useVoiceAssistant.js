@@ -5,10 +5,6 @@ import {
 } from "../services/liveAudioService";
 
 function toWsBaseUrl(apiHttpUrl) {
-  if (apiHttpUrl.startsWith("/")) {
-    const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    return `${wsProto}//${window.location.host}${apiHttpUrl}`;
-  }
   return apiHttpUrl.replace(/^http/i, "ws");
 }
 

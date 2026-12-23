@@ -3,7 +3,7 @@ import "./App.css";
 import { VoiceAssistant } from "./components/VoiceAssistant/VoiceAssistant";
 import { VoiceAssistantButton } from "./components/VoiceAssistant/VoiceAssistantButton";
 
-const API = import.meta.env.PROD ? "/api" : "http://localhost:8000";
+const API = "http://localhost:8000";
 
 const STUDY_ACTIONS = [
   { label: "Summarize", prompt: "Summarize the main points of this document." },
