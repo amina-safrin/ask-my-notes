@@ -98,3 +98,9 @@ from agent_langchain import ask_agent
 def agent(q: Question):
     answer, steps = ask_agent(q.question)
     return {"answer": answer, "steps": steps}
+
+
+# ---------- Gemini Live Voice Assistant routes ----------
+from routes.voice_routes import router as voice_router
+
+app.include_router(voice_router)

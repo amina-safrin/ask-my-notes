@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import "./App.css";
+import { VoiceAssistant } from "./components/VoiceAssistant/VoiceAssistant";
+import { VoiceAssistantButton } from "./components/VoiceAssistant/VoiceAssistantButton";
 
 const API = "http://localhost:8000";
 
@@ -49,6 +51,7 @@ function App() {
   const [showPinnedOnly, setShowPinnedOnly] = useState(false);
   const [copiedId, setCopiedId] = useState(null);
   const [openSources, setOpenSources] = useState({});
+  const [voiceOpen, setVoiceOpen] = useState(false);
   const [toast, setToast] = useState("");
   const [backendStatus, setBackendStatus] = useState({
     online: null,
@@ -735,6 +738,12 @@ function App() {
             </button>
           )}
 
+          <VoiceAssistantButton
+            onClick={() => setVoiceOpen(true)}
+            active={voiceOpen}
+            disabled={uploading}
+          />
+
           <button
             type="button"
             className="send-btn"
@@ -754,6 +763,14 @@ function App() {
           <span>Drag &amp; drop PDF anywhere</span>
         </div>
       </div>
+
+      <VoiceAssistant
+        isOpen={voiceOpen}
+        onClose={() => setVoiceOpen(false)}
+        apiUrl={API}
+        activeFile={backendStatus.activeFile}
+        backendOnline={backendStatus.online}
+      />
     </div>
   );
 }
