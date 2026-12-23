@@ -53,7 +53,13 @@ function mergeTranscriptTurn(prev, role, chunkText, finished, pendingSources = [
   ];
 }
 
-export function useVoiceAssistant({ apiUrl, activeFile, backendOnline }) {
+export function useVoiceAssistant({
+  apiUrl,
+  sessionId,
+  activeDocId,
+  activeFile,
+  backendOnline,
+}) {
   const [status, setStatus] = useState("idle");
   const [error, setError] = useState("");
   const [micLevel, setMicLevel] = useState(0);
@@ -67,7 +73,7 @@ export function useVoiceAssistant({ apiUrl, activeFile, backendOnline }) {
   const statusRef = useRef("idle");
   const pendingSourcesRef = useRef([]);
   const manualStopRef = useRef(false);
-  const prevActiveFileRef = useRef(activeFile);
+  const prevActiveDocKeyRef = useRef(activeDocId || activeFile);
 
   useEffect(() => {
     statusRef.current = status;
@@ -114,9 +120,10 @@ export function useVoiceAssistant({ apiUrl, activeFile, backendOnline }) {
 
   // Stop active voice session if the selected PDF changes or is unloaded
   useEffect(() => {
-    const previous = prevActiveFileRef.current;
-    prevActiveFileRef.current = activeFile;
-    if (previous !== activeFile && wsRef.current) {
+    const currentKey = activeDocId || activeFile;
+    const previous = prevActiveDocKeyRef.current;
+    prevActiveDocKeyRef.current = currentKey;
+    if (previous !== currentKey && wsRef.current) {
       manualStopRef.current = true;
       teardownResources();
       queueMicrotask(() => {
@@ -132,7 +139,7 @@ export function useVoiceAssistant({ apiUrl, activeFile, backendOnline }) {
         );
       });
     }
-  }, [activeFile, teardownResources]);
+  }, [activeDocId, activeFile, teardownResources]);
 
   // Cleanup on unmount
   useEffect(() => {
@@ -175,7 +182,9 @@ export function useVoiceAssistant({ apiUrl, activeFile, backendOnline }) {
 
     // Pre-check backend voice readiness
     try {
-      const checkRes = await fetch(`${apiUrl}/voice/status`);
+      const checkRes = await fetch(`${apiUrl}/voice/status`, {
+        headers: sessionId ? { "X-Session-Id": sessionId } : {},
+      });
       if (checkRes.ok) {
         const info = await checkRes.json();
         if (!info.ready) {
@@ -224,7 +233,10 @@ export function useVoiceAssistant({ apiUrl, activeFile, backendOnline }) {
       return;
     }
 
-    const wsUrl = `${toWsBaseUrl(apiUrl)}/ws/voice?expected_file=${encodeURIComponent(activeFile)}`;
+    const wsParams = new URLSearchParams({ expected_file: activeFile });
+    if (sessionId) wsParams.set("session_id", sessionId);
+    if (activeDocId) wsParams.set("expected_doc_id", activeDocId);
+    const wsUrl = `${toWsBaseUrl(apiUrl)}/ws/voice?${wsParams.toString()}`;
     const ws = new WebSocket(wsUrl);
     wsRef.current = ws;
 
@@ -345,7 +357,7 @@ export function useVoiceAssistant({ apiUrl, activeFile, backendOnline }) {
         setStatus("disconnected");
       }
     };
-  }, [activeFile, apiUrl, backendOnline, teardownResources]);
+  }, [activeDocId, activeFile, apiUrl, backendOnline, sessionId, teardownResources]);
 
   const toggleMute = useCallback(() => {
     const audio = audioRef.current;

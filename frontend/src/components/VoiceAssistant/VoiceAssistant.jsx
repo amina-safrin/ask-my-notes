@@ -17,6 +17,8 @@ export function VoiceAssistant({
   isOpen,
   onClose,
   apiUrl,
+  sessionId,
+  activeDocId,
   activeFile,
   backendOnline,
 }) {
@@ -31,7 +33,13 @@ export function VoiceAssistant({
     endSession,
     toggleMute,
     clearTranscript,
-  } = useVoiceAssistant({ apiUrl, activeFile, backendOnline });
+  } = useVoiceAssistant({
+    apiUrl,
+    sessionId,
+    activeDocId,
+    activeFile,
+    backendOnline,
+  });
 
   if (!isOpen) return null;
 

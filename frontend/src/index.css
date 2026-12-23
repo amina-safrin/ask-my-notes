@@ -28,6 +28,8 @@ body,
 #root {
   height: 100%;
   margin: 0;
+  max-width: 100%;
+  overflow-x: clip;
 }
 
 body {
@@ -38,6 +40,7 @@ body {
     radial-gradient(circle at 12% 10%, rgba(245, 158, 11, 0.16), transparent 40%),
     radial-gradient(circle at 88% 90%, rgba(234, 88, 12, 0.12), transparent 42%);
   -webkit-font-smoothing: antialiased;
+  -webkit-text-size-adjust: 100%;
 }
 
 ::-webkit-scrollbar {

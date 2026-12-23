@@ -21,12 +21,12 @@ DEFAULT_LIVE_MODEL = "gemini-live-1"
 MAX_SESSION_SECONDS = int(os.getenv("GEMINI_LIVE_MAX_SESSION_SECONDS", "600"))
 
 
-def get_voice_configuration() -> dict:
-    """Return non-secret Gemini Live configuration and readiness status."""
+def get_voice_configuration(session_id: str | None = None) -> dict:
+    """Return non-secret Gemini Live configuration and session-scoped readiness."""
     load_dotenv()
     api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
     model = (os.getenv("GEMINI_LIVE_MODEL") or DEFAULT_LIVE_MODEL).strip() or DEFAULT_LIVE_MODEL
-    doc_state = get_active_document_state()
+    doc_state = get_active_document_state(session_id)
 
     reason = None
     if not api_key:
@@ -37,6 +37,7 @@ def get_voice_configuration() -> dict:
     return {
         "api_key_configured": bool(api_key),
         "model": model,
+        "active_doc_id": doc_state["active_doc_id"],
         "active_file": doc_state["active_file"],
         "pieces": doc_state["pieces"],
         "ready": bool(api_key and doc_state["ready"]),
@@ -119,18 +120,51 @@ async def _send_json_safe(ws: WebSocket, payload: dict) -> None:
         pass
 
 
-def _execute_tool(name: str, args: dict, session_file: str) -> dict:
+def _execute_tool(
+    name: str,
+    args: dict,
+    session_id: str,
+    session_doc_id: str,
+    session_file: str,
+) -> dict:
     if name == "get_document_overview":
-        return get_document_overview(expected_file=session_file, max_chunks=6)
+        return get_document_overview(
+            session_id=session_id,
+            expected_doc_id=session_doc_id,
+            expected_file=session_file,
+            max_chunks=6,
+        )
     query = (args or {}).get("query", "")
-    return retrieve_document_chunks(query=query, expected_file=session_file, n_results=4)
+    return retrieve_document_chunks(
+        query=query,
+        session_id=session_id,
+        expected_doc_id=session_doc_id,
+        expected_file=session_file,
+        n_results=4,
+    )
 
 
-async def run_voice_session(ws: WebSocket, expected_file: str | None = None) -> None:
-    """Bridge audio and events between the browser WebSocket and Gemini Live API."""
+async def run_voice_session(
+    ws: WebSocket,
+    session_id: str | None = None,
+    expected_doc_id: str | None = None,
+    expected_file: str | None = None,
+) -> None:
+    """Bridge audio and events between one browser session WebSocket and Gemini Live API."""
     load_dotenv()
     api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
     model = (os.getenv("GEMINI_LIVE_MODEL") or DEFAULT_LIVE_MODEL).strip() or DEFAULT_LIVE_MODEL
+
+    if not session_id:
+        await _send_json_safe(
+            ws,
+            {
+                "type": "error",
+                "code": "invalid_session",
+                "message": "Missing workspace session. Refresh the page and upload a PDF first.",
+            },
+        )
+        return
 
     if not api_key:
         await _send_json_safe(
@@ -143,8 +177,8 @@ async def run_voice_session(ws: WebSocket, expected_file: str | None = None) -> 
         )
         return
 
-    doc_state = get_active_document_state()
-    if not doc_state["ready"] or not doc_state["active_file"]:
+    doc_state = get_active_document_state(session_id)
+    if not doc_state["ready"] or not doc_state["active_file"] or not doc_state["active_doc_id"]:
         await _send_json_safe(
             ws,
             {
@@ -155,14 +189,18 @@ async def run_voice_session(ws: WebSocket, expected_file: str | None = None) -> 
         )
         return
 
+    session_doc_id = doc_state["active_doc_id"]
     session_file = doc_state["active_file"]
-    if expected_file and expected_file != session_file:
+    if (expected_doc_id and expected_doc_id != session_doc_id) or (
+        expected_file and not expected_doc_id and expected_file != session_file
+    ):
         await _send_json_safe(
             ws,
             {
                 "type": "error",
                 "code": "document_changed",
                 "message": f"Active PDF changed to '{session_file}'. Please reopen Voice Assistant.",
+                "active_doc_id": session_doc_id,
                 "active_file": session_file,
             },
         )
@@ -186,6 +224,7 @@ async def run_voice_session(ws: WebSocket, expected_file: str | None = None) -> 
                 ws,
                 {
                     "type": "ready",
+                    "active_doc_id": session_doc_id,
                     "active_file": session_file,
                     "pieces": doc_state["pieces"],
                     "model": model,
@@ -250,9 +289,9 @@ async def run_voice_session(ws: WebSocket, expected_file: str | None = None) -> 
                         if stop_event.is_set():
                             return
 
-                        # Check if active document was replaced/cleared externally mid-session
-                        current_doc = get_active_document_state()
-                        if current_doc["active_file"] != session_file:
+                        # Check if THIS session's active document changed or was deleted mid-session
+                        current_doc = get_active_document_state(session_id)
+                        if current_doc["active_doc_id"] != session_doc_id:
                             await _send_json_safe(
                                 ws,
                                 {
@@ -262,6 +301,7 @@ async def run_voice_session(ws: WebSocket, expected_file: str | None = None) -> 
                                         f"The active PDF changed to '{current_doc['active_file'] or 'none'}'. "
                                         "Voice session ended to prevent mixing documents."
                                     ),
+                                    "active_doc_id": current_doc["active_doc_id"],
                                     "active_file": current_doc["active_file"],
                                 },
                             )
@@ -280,6 +320,8 @@ async def run_voice_session(ws: WebSocket, expected_file: str | None = None) -> 
                                     _execute_tool,
                                     fc.name,
                                     dict(fc.args or {}),
+                                    session_id,
+                                    session_doc_id,
                                     session_file,
                                 )
                                 if result.get("document_changed"):
@@ -289,6 +331,7 @@ async def run_voice_session(ws: WebSocket, expected_file: str | None = None) -> 
                                             "type": "error",
                                             "code": "document_changed",
                                             "message": result.get("error"),
+                                            "active_doc_id": result.get("active_doc_id"),
                                             "active_file": result.get("active_file"),
                                         },
                                     )
@@ -364,7 +407,6 @@ async def run_voice_session(ws: WebSocket, expected_file: str | None = None) -> 
 
                         if sc.turn_complete:
                             if awaiting_tool_followup:
-                                # Ignore the intermediate turn_complete emitted right after a tool_call
                                 continue
                             await _send_json_safe(ws, {"type": "turn_complete"})
 

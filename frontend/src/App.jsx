@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import "./App.css";
 import { VoiceAssistant } from "./components/VoiceAssistant/VoiceAssistant";
 import { VoiceAssistantButton } from "./components/VoiceAssistant/VoiceAssistantButton";
+import { getOrCreateSessionId, sessionHeaders } from "./utils/session";
 
 const API = import.meta.env.PROD ? "/api" : "http://localhost:8000";
 
@@ -53,10 +54,16 @@ function App() {
   const [openSources, setOpenSources] = useState({});
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [toast, setToast] = useState("");
+  const [mobileTab, setMobileTab] = useState("chat");
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [keyboardOpen, setKeyboardOpen] = useState(false);
+  const [sessionId] = useState(() => getOrCreateSessionId());
   const [backendStatus, setBackendStatus] = useState({
     online: null,
     pieces: 0,
     activeFile: null,
+    activeDocId: null,
+    documents: [],
   });
 
   const chatEndRef = useRef(null);
@@ -70,51 +77,113 @@ function App() {
     toastTimer.current = setTimeout(() => setToast(""), 2400);
   }, []);
 
+  const syncWorkspaceState = useCallback((data) => {
+    setBackendStatus({
+      online: true,
+      pieces: data.pieces ?? 0,
+      activeFile: data.active_file ?? null,
+      activeDocId: data.active_doc_id ?? null,
+      documents: Array.isArray(data.documents) ? data.documents : [],
+    });
+  }, []);
+
   const checkHealth = useCallback(async () => {
     try {
-      const res = await fetch(`${API}/`);
+      const res = await fetch(`${API}/`, {
+        headers: sessionHeaders(sessionId),
+      });
       if (!res.ok) throw new Error("Unhealthy");
       const data = await res.json();
-      setBackendStatus({
-        online: true,
-        pieces: data.pieces ?? 0,
-        activeFile: data.active_file ?? null,
-      });
+      syncWorkspaceState(data);
     } catch {
-      setBackendStatus({ online: false, pieces: 0, activeFile: null });
+      setBackendStatus({
+        online: false,
+        pieces: 0,
+        activeFile: null,
+        activeDocId: null,
+        documents: [],
+      });
     }
-  }, []);
+  }, [sessionId, syncWorkspaceState]);
 
   useEffect(() => {
     let cancelled = false;
-    fetch(`${API}/`)
-      .then((res) => {
+    const headers = sessionHeaders(sessionId);
+    Promise.all([
+      fetch(`${API}/`, { headers }).then((res) => {
         if (!res.ok) throw new Error("Unhealthy");
         return res.json();
-      })
-      .then((data) => {
+      }),
+      fetch(`${API}/chat/history`, { headers })
+        .then((res) => (res.ok ? res.json() : { messages: [] }))
+        .catch(() => ({ messages: [] })),
+    ])
+      .then(([workspaceData, historyData]) => {
         if (!cancelled) {
-          setBackendStatus({
-            online: true,
-            pieces: data.pieces ?? 0,
-            activeFile: data.active_file ?? null,
-          });
+          syncWorkspaceState(workspaceData);
+          const restored = Array.isArray(historyData?.messages)
+            ? historyData.messages.map((m) => ({
+                ...m,
+                time: m.time || formatTime(),
+              }))
+            : [];
+          if (restored.length > 0) {
+            setMessages(restored);
+          }
         }
       })
       .catch(() => {
         if (!cancelled) {
-          setBackendStatus({ online: false, pieces: 0, activeFile: null });
+          setBackendStatus({
+            online: false,
+            pieces: 0,
+            activeFile: null,
+            activeDocId: null,
+            documents: [],
+          });
         }
       });
     return () => {
       cancelled = true;
       if (toastTimer.current) clearTimeout(toastTimer.current);
     };
-  }, []);
+  }, [sessionId, syncWorkspaceState]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, loading, uploading]);
+
+  useEffect(() => {
+    const vv = window.visualViewport;
+    const root = document.documentElement;
+
+    function syncViewport() {
+      const isCompact = window.innerWidth <= 768;
+      if (vv && isCompact) {
+        root.style.setProperty("--app-height", `${vv.height}px`);
+        const isKb = vv.height < window.innerHeight * 0.78;
+        setKeyboardOpen(isKb);
+        if (isKb) {
+          chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+        }
+      } else {
+        root.style.removeProperty("--app-height");
+        setKeyboardOpen(false);
+      }
+      if (!isCompact) {
+        setMobileMenuOpen(false);
+      }
+    }
+
+    syncViewport();
+    vv?.addEventListener("resize", syncViewport);
+    window.addEventListener("resize", syncViewport);
+    return () => {
+      vv?.removeEventListener("resize", syncViewport);
+      window.removeEventListener("resize", syncViewport);
+      root.style.removeProperty("--app-height");
+    };
+  }, []);
 
   function resizeTextarea(el) {
     if (!el) return;
@@ -149,8 +218,11 @@ function App() {
     try {
       const res = await fetch(`${API}/ask`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question: textToAsk }),
+        headers: sessionHeaders(sessionId, { "Content-Type": "application/json" }),
+        body: JSON.stringify({
+          question: textToAsk,
+          doc_id: backendStatus.activeDocId,
+        }),
       });
       if (!res.ok) throw new Error("Server error");
       const data = await res.json();
@@ -166,7 +238,7 @@ function App() {
       addMessage({
         role: "bot",
         error: true,
-        text: "Could not reach the backend at http://localhost:8000. Make sure uvicorn is running.",
+        text: "Could not reach the backend server. Please retry in a moment.",
       });
       setBackendStatus((prev) => ({ ...prev, online: false }));
     } finally {
@@ -194,26 +266,39 @@ function App() {
     try {
       const res = await fetch(`${API}/upload`, {
         method: "POST",
+        headers: sessionHeaders(sessionId),
         body: form,
       });
       if (!res.ok) throw new Error("Upload failed");
       const data = await res.json();
-      setMessages([
-        {
-          id: `${Date.now()}-upload`,
+      if (data.pieces > 0) {
+        setMessages([
+          {
+            id: `${Date.now()}-upload`,
+            role: "bot",
+            time: formatTime(),
+            pinned: false,
+            isSystem: true,
+            text: data.message,
+          },
+        ]);
+        setBackendStatus({
+          online: true,
+          pieces: data.pieces ?? 0,
+          activeFile: data.filename ?? file.name,
+          activeDocId: data.doc_id ?? null,
+          documents: Array.isArray(data.documents) ? data.documents : [],
+        });
+        showToast(`Loaded ${data.filename ?? file.name}`);
+      } else {
+        addMessage({
           role: "bot",
-          time: formatTime(),
-          pinned: false,
-          isSystem: true,
-          text: data.message,
-        },
-      ]);
-      setBackendStatus({
-        online: true,
-        pieces: data.pieces ?? 0,
-        activeFile: data.filename ?? file.name,
-      });
-      showToast(`Loaded ${data.filename ?? file.name}`);
+          error: true,
+          text: data.message || `No readable text was found in ${file.name}.`,
+        });
+      }
+      setMobileTab("chat");
+      setMobileMenuOpen(false);
     } catch {
       addMessage({
         role: "bot",
@@ -225,16 +310,60 @@ function App() {
     }
   }
 
+  async function handleSelectDocument(docId) {
+    if (!docId || loading || uploading) return;
+    try {
+      const res = await fetch(`${API}/documents/${encodeURIComponent(docId)}/select`, {
+        method: "POST",
+        headers: sessionHeaders(sessionId),
+      });
+      if (!res.ok) throw new Error("Select failed");
+      const data = await res.json();
+      syncWorkspaceState(data);
+      setOpenSources({});
+      if (data.active_file) {
+        showToast(`Switched to ${data.active_file}`);
+      }
+    } catch {
+      showToast("Could not switch PDF");
+    }
+  }
+
+  async function handleDeleteDocument(docId) {
+    if (!docId || loading || uploading) return;
+    try {
+      const res = await fetch(`${API}/documents/${encodeURIComponent(docId)}`, {
+        method: "DELETE",
+        headers: sessionHeaders(sessionId),
+      });
+      if (!res.ok) throw new Error("Delete failed");
+      const data = await res.json();
+      syncWorkspaceState(data);
+      setOpenSources({});
+      if (!data.active_doc_id) {
+        setMessages([]);
+        setShowPinnedOnly(false);
+      }
+      showToast("PDF removed from workspace");
+    } catch {
+      showToast("Could not remove PDF");
+    }
+  }
+
   async function handleUnloadPdf() {
     if (loading || uploading) return;
+    if (backendStatus.activeDocId) {
+      await handleDeleteDocument(backendStatus.activeDocId);
+      return;
+    }
     try {
-      const res = await fetch(`${API}/clear`, { method: "POST" });
+      const res = await fetch(`${API}/clear`, {
+        method: "POST",
+        headers: sessionHeaders(sessionId),
+      });
       if (!res.ok) throw new Error("Failed to clear");
-      setBackendStatus((prev) => ({
-        ...prev,
-        pieces: 0,
-        activeFile: null,
-      }));
+      const data = await res.json();
+      syncWorkspaceState(data);
       setMessages([]);
       setOpenSources({});
       setShowPinnedOnly(false);
@@ -242,6 +371,19 @@ function App() {
     } catch {
       showToast("Could not unload PDF");
     }
+  }
+
+  function handleClearChat() {
+    setMessages([]);
+    setShowPinnedOnly(false);
+    fetch(`${API}/chat/history`, {
+      method: "DELETE",
+      headers: sessionHeaders(sessionId),
+    }).catch(() => {});
+  }
+
+  function getPreviewUrl(docId) {
+    return `${API}/documents/${encodeURIComponent(docId)}/preview?session_id=${encodeURIComponent(sessionId)}`;
   }
 
   async function handleCopy(id, text) {
@@ -258,9 +400,15 @@ function App() {
   }
 
   function togglePin(id) {
-    setMessages((prev) =>
-      prev.map((m) => (m.id === id ? { ...m, pinned: !m.pinned } : m))
-    );
+    setMessages((prev) => {
+      const next = prev.map((m) => (m.id === id ? { ...m, pinned: !m.pinned } : m));
+      fetch(`${API}/chat/history`, {
+        method: "PUT",
+        headers: sessionHeaders(sessionId, { "Content-Type": "application/json" }),
+        body: JSON.stringify({ messages: next }),
+      }).catch(() => {});
+      return next;
+    });
   }
 
   function toggleSourceExcerpt(msgId, sourceKey) {
@@ -350,10 +498,14 @@ function App() {
   const lastBotMsgId = [...messages]
     .reverse()
     .find((m) => m.role === "bot" && !m.error && !m.isSystem)?.id;
+  const collectedSources = groupExcerptsBySource(
+    messages.flatMap((m) => m.sources ?? []),
+    messages.flatMap((m) => m.excerpts ?? [])
+  );
 
   return (
     <div
-      className="app-shell"
+      className={`app-shell${keyboardOpen ? " keyboard-open" : ""}`}
       onDragEnter={handleDragEnter}
       onDragLeave={handleDragLeave}
       onDragOver={handleDragOver}
@@ -406,16 +558,28 @@ function App() {
                     ? `${backendStatus.activeFile} · ${backendStatus.pieces} chunks`
                     : "No PDF loaded"}
               </div>
-              {backendStatus.activeFile && (
-                <button
-                  type="button"
-                  className="unload-btn"
-                  onClick={handleUnloadPdf}
-                  title="Unload current PDF"
-                  aria-label="Unload current PDF"
-                >
-                  ✕
-                </button>
+              {backendStatus.activeFile && backendStatus.activeDocId && (
+                <>
+                  <a
+                    className="preview-btn"
+                    href={getPreviewUrl(backendStatus.activeDocId)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title="Preview active PDF"
+                    aria-label="Preview active PDF"
+                  >
+                    ↗
+                  </a>
+                  <button
+                    type="button"
+                    className="unload-btn"
+                    onClick={handleUnloadPdf}
+                    title="Remove current PDF"
+                    aria-label="Remove current PDF"
+                  >
+                    ✕
+                  </button>
+                </>
               )}
             </div>
           )}
@@ -423,7 +587,7 @@ function App() {
           {pinnedCount > 0 && (
             <button
               type="button"
-              className={`header-btn${showPinnedOnly ? " active" : ""}`}
+              className={`header-btn desktop-only-action${showPinnedOnly ? " active" : ""}`}
               onClick={() => setShowPinnedOnly((v) => !v)}
             >
               ★ Saved ({pinnedCount})
@@ -434,7 +598,7 @@ function App() {
             <>
               <button
                 type="button"
-                className="header-btn"
+                className="header-btn desktop-only-action"
                 onClick={handleExport}
                 title="Download conversation as Markdown"
               >
@@ -442,21 +606,169 @@ function App() {
               </button>
               <button
                 type="button"
-                className="header-btn"
-                onClick={() => {
-                  setMessages([]);
-                  setShowPinnedOnly(false);
-                }}
+                className="header-btn desktop-only-action"
+                onClick={handleClearChat}
               >
                 Clear
               </button>
             </>
           )}
+
+          <button
+            type="button"
+            className={`mobile-menu-toggle${mobileMenuOpen ? " active" : ""}`}
+            onClick={() => setMobileMenuOpen((v) => !v)}
+            aria-expanded={mobileMenuOpen}
+            aria-controls="mobile-nav-drawer"
+            aria-label={mobileMenuOpen ? "Close menu" : "Open menu"}
+          >
+            {mobileMenuOpen ? (
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+                <line x1="18" y1="6" x2="6" y2="18" />
+                <line x1="6" y1="6" x2="18" y2="18" />
+              </svg>
+            ) : (
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+                <line x1="3" y1="6" x2="21" y2="6" />
+                <line x1="3" y1="12" x2="21" y2="12" />
+                <line x1="3" y1="18" x2="21" y2="18" />
+              </svg>
+            )}
+          </button>
         </div>
       </header>
 
+      {mobileMenuOpen && (
+        <nav id="mobile-nav-drawer" className="mobile-nav-drawer" aria-label="Mobile actions">
+          <button
+            type="button"
+            className="mobile-nav-item"
+            disabled={uploading}
+            onClick={() => {
+              setMobileMenuOpen(false);
+              setVoiceOpen(true);
+            }}
+          >
+            Voice Assistant
+          </button>
+
+          {pinnedCount > 0 && (
+            <button
+              type="button"
+              className={`mobile-nav-item${showPinnedOnly ? " active" : ""}`}
+              onClick={() => {
+                setShowPinnedOnly((v) => !v);
+                setMobileTab("chat");
+                setMobileMenuOpen(false);
+              }}
+            >
+              ★ Saved ({pinnedCount})
+            </button>
+          )}
+
+          {messages.length > 0 && (
+            <>
+              <button
+                type="button"
+                className="mobile-nav-item"
+                onClick={() => {
+                  handleExport();
+                  setMobileMenuOpen(false);
+                }}
+              >
+                Export Chat
+              </button>
+              <button
+                type="button"
+                className="mobile-nav-item"
+                onClick={() => {
+                  handleClearChat();
+                  setMobileMenuOpen(false);
+                }}
+              >
+                Clear Chat
+              </button>
+            </>
+          )}
+
+          {backendStatus.activeFile && (
+            <button
+              type="button"
+              className="mobile-nav-item danger"
+              disabled={busy}
+              onClick={() => {
+                handleUnloadPdf();
+                setMobileMenuOpen(false);
+              }}
+            >
+              Unload PDF
+            </button>
+          )}
+        </nav>
+      )}
+
+      <div className="mobile-tabs" role="tablist" aria-label="Workspace view">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mobileTab === "chat"}
+          className={`mobile-tab-btn${mobileTab === "chat" ? " active" : ""}`}
+          onClick={() => setMobileTab("chat")}
+        >
+          Chat{messages.length > 0 ? ` (${messages.length})` : ""}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mobileTab === "pdf"}
+          className={`mobile-tab-btn${mobileTab === "pdf" ? " active" : ""}`}
+          onClick={() => setMobileTab("pdf")}
+        >
+          PDF &amp; Notes{backendStatus.activeFile ? ` · ${backendStatus.pieces}` : ""}
+        </button>
+      </div>
+
+      {backendStatus.documents.length > 1 && (
+        <div className={`quick-bar session-docs-bar${mobileTab !== "chat" ? " mobile-hidden" : ""}`}>
+          <span className="quick-bar-label">Your PDFs</span>
+          {backendStatus.documents.map((doc) => (
+            <div key={doc.doc_id} className={`doc-chip-group${doc.is_active ? " active" : ""}`}>
+              <button
+                type="button"
+                className="doc-chip-btn"
+                disabled={busy}
+                onClick={() => handleSelectDocument(doc.doc_id)}
+                title={doc.filename}
+              >
+                {doc.filename}
+              </button>
+              <a
+                className="doc-chip-action"
+                href={getPreviewUrl(doc.doc_id)}
+                target="_blank"
+                rel="noopener noreferrer"
+                title={`Preview ${doc.filename}`}
+                aria-label={`Preview ${doc.filename}`}
+              >
+                ↗
+              </a>
+              <button
+                type="button"
+                className="doc-chip-action danger"
+                disabled={busy}
+                onClick={() => handleDeleteDocument(doc.doc_id)}
+                title={`Delete ${doc.filename}`}
+                aria-label={`Delete ${doc.filename}`}
+              >
+                ✕
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
       {backendStatus.activeFile && messages.length > 0 && (
-        <div className="quick-bar">
+        <div className={`quick-bar${mobileTab !== "chat" ? " mobile-hidden" : ""}`}>
           <span className="quick-bar-label">Quick ask</span>
           {STUDY_ACTIONS.map((action) => (
             <button
@@ -472,7 +784,165 @@ function App() {
         </div>
       )}
 
-      <main className="chat-panel">
+      {mobileTab === "pdf" && (
+        <section className="mobile-pdf-panel" aria-label="PDF document and matched notes">
+          <div className="mobile-pdf-card">
+            <div className="mobile-pdf-meta">
+              <span className="mobile-pdf-kicker">Active Document</span>
+              <h3>{backendStatus.activeFile ?? "No PDF loaded"}</h3>
+              <p>
+                {backendStatus.online === false
+                  ? "Backend offline · tap Retry in header"
+                  : backendStatus.activeFile
+                    ? `${backendStatus.pieces} indexed chunks ready for Q&A and Voice`
+                    : "Upload a PDF below to index notes for chat and voice."}
+              </p>
+            </div>
+            {backendStatus.activeFile && backendStatus.activeDocId && (
+              <div className="mobile-pdf-actions">
+                <a
+                  className="header-btn"
+                  href={getPreviewUrl(backendStatus.activeDocId)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Preview PDF
+                </a>
+                <button
+                  type="button"
+                  className="header-btn"
+                  disabled={busy}
+                  onClick={handleUnloadPdf}
+                >
+                  Delete PDF
+                </button>
+              </div>
+            )}
+          </div>
+
+          {backendStatus.documents.length > 0 && (
+            <div className="mobile-pdf-section">
+              <h4>Your Workspace PDFs ({backendStatus.documents.length})</h4>
+              <div className="mobile-docs-list">
+                {backendStatus.documents.map((doc) => (
+                  <div key={doc.doc_id} className={`mobile-doc-row${doc.is_active ? " active" : ""}`}>
+                    <button
+                      type="button"
+                      className="mobile-doc-select"
+                      disabled={busy}
+                      onClick={() => handleSelectDocument(doc.doc_id)}
+                    >
+                      <span className="mobile-doc-name">{doc.filename}</span>
+                      <span className="mobile-doc-meta">
+                        {doc.pieces} chunks{doc.is_active ? " · Active" : ""}
+                      </span>
+                    </button>
+                    <a
+                      className="header-btn"
+                      href={getPreviewUrl(doc.doc_id)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      aria-label={`Preview ${doc.filename}`}
+                    >
+                      Preview
+                    </a>
+                    <button
+                      type="button"
+                      className="header-btn"
+                      disabled={busy}
+                      onClick={() => handleDeleteDocument(doc.doc_id)}
+                      aria-label={`Delete ${doc.filename}`}
+                    >
+                      ✕
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <label className={`upload-dropzone${busy ? " disabled" : ""}`} htmlFor="pdf-upload-panel">
+            <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="17 8 12 3 7 8" />
+              <line x1="12" y1="3" x2="12" y2="15" />
+            </svg>
+            <strong>
+              {uploading
+                ? "Indexing PDF..."
+                : backendStatus.activeFile
+                  ? "Switch to a different PDF"
+                  : "Upload a PDF document"}
+            </strong>
+            <span>Uploading replaces the previous PDF automatically</span>
+            <input
+              id="pdf-upload-panel"
+              name="pdf-upload-panel"
+              type="file"
+              accept=".pdf"
+              hidden
+              disabled={busy}
+              onChange={handleFileInput}
+            />
+          </label>
+
+          {backendStatus.activeFile && (
+            <div className="mobile-pdf-section">
+              <h4>Quick Study Prompts</h4>
+              <div className="starter-grid">
+                {STUDY_ACTIONS.map((action) => (
+                  <button
+                    key={action.label}
+                    type="button"
+                    className="starter-chip"
+                    disabled={busy}
+                    onClick={() => {
+                      setMobileTab("chat");
+                      askQuestion(action.prompt);
+                    }}
+                  >
+                    {action.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {collectedSources.length > 0 && (
+            <div className="mobile-pdf-section">
+              <h4>Matched Passages ({collectedSources.length})</h4>
+              <div className="mobile-excerpts-list">
+                {collectedSources.map((src) => (
+                  <div key={src.key} className="excerpt-drawer">
+                    <div className="excerpt-title">
+                      <span>{src.key}</span>
+                    </div>
+                    {src.texts.length > 0 ? (
+                      src.texts.map((snippet, idx) => (
+                        <p
+                          key={idx}
+                          style={{
+                            marginTop: idx > 0 ? "8px" : 0,
+                            paddingTop: idx > 0 ? "8px" : 0,
+                            borderTop:
+                              idx > 0 ? "1px dashed var(--accent-border)" : "none",
+                          }}
+                        >
+                          “{snippet}”
+                        </p>
+                      ))
+                    ) : (
+                      <p>Referenced page citation from your active PDF.</p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      <main className={`chat-panel${mobileTab !== "chat" ? " mobile-hidden" : ""}`}>
         {visibleMessages.length === 0 && !busy ? (
           <div className="welcome-state">
             <div className="welcome-badge">
@@ -511,7 +981,7 @@ function App() {
                 ))}
               </div>
             ) : (
-              <label className="upload-dropzone">
+              <label className="upload-dropzone" htmlFor="pdf-upload-welcome">
                 <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                   <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
                   <polyline points="17 8 12 3 7 8" />
@@ -520,6 +990,8 @@ function App() {
                 <strong>Click to choose a PDF</strong>
                 <span>or drag and drop your file anywhere here</span>
                 <input
+                  id="pdf-upload-welcome"
+                  name="pdf-upload-welcome"
                   type="file"
                   accept=".pdf"
                   hidden
@@ -680,9 +1152,19 @@ function App() {
         )}
       </main>
 
-      <div className="dock-wrapper">
+      <div className={`dock-wrapper${mobileTab !== "chat" ? " mobile-hidden" : ""}`}>
         <div className="ask-dock">
-          <label className={`upload-btn${busy ? " disabled" : ""}`}>
+          <label
+            className={`upload-btn${busy ? " disabled" : ""}`}
+            htmlFor="pdf-upload-dock"
+            title={
+              uploading
+                ? "Uploading PDF"
+                : backendStatus.activeFile
+                  ? "Switch PDF"
+                  : "Upload PDF"
+            }
+          >
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
               <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
               <polyline points="17 8 12 3 7 8" />
@@ -696,6 +1178,8 @@ function App() {
                   : "Upload PDF"}
             </span>
             <input
+              id="pdf-upload-dock"
+              name="pdf-upload-dock"
               type="file"
               accept=".pdf"
               hidden
@@ -705,6 +1189,8 @@ function App() {
           </label>
 
           <textarea
+            id="ask-question-input"
+            name="question"
             ref={textareaRef}
             rows={1}
             className="ask-textarea"
@@ -747,6 +1233,7 @@ function App() {
           <button
             type="button"
             className="send-btn"
+            aria-label="Send question"
             onClick={() => askQuestion()}
             disabled={busy || !question.trim()}
           >
@@ -768,6 +1255,8 @@ function App() {
         isOpen={voiceOpen}
         onClose={() => setVoiceOpen(false)}
         apiUrl={API}
+        sessionId={sessionId}
+        activeDocId={backendStatus.activeDocId}
         activeFile={backendStatus.activeFile}
         backendOnline={backendStatus.online}
       />
