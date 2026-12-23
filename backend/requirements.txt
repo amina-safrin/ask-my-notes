@@ -2,6 +2,7 @@ fastapi
 uvicorn
 groq
 chromadb
+tokenizers<1.0.0
 pypdf
 python-dotenv
 python-multipart
