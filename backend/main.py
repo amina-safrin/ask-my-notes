@@ -90,3 +90,11 @@ def upload(file: UploadFile):
         "filename": name,
         "pieces": count,
     }
+# ---------- DAY 3: the agent door ----------
+from agent_langchain import ask_agent
+
+
+@app.post("/agent")
+def agent(q: Question):
+    answer, steps = ask_agent(q.question)
+    return {"answer": answer, "steps": steps}
